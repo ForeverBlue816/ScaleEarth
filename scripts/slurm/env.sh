@@ -28,7 +28,13 @@ se_check_project() {
 }
 
 se_activate() {
+    # conda's activation scripts read unset variables, so relax `set -u` here
+    local restore_u=0
+    [[ $- == *u* ]] && restore_u=1
+    set +u
     module load Miniforge3 2>/dev/null || true
     # shellcheck disable=SC1091
     source activate "$SE_ENV"
+    (( restore_u )) && set -u
+    return 0
 }

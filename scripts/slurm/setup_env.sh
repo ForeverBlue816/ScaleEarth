@@ -5,11 +5,13 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 se_check_project
 
+set +u  # conda / Lmod scripts read unset variables
 module load Miniforge3
 if [[ ! -d "$SE_ENV" ]]; then
     conda create -y -p "$SE_ENV" -c conda-forge python=3.11 p7zip
 fi
-source activate "$SE_ENV"
+set -u
+se_activate
 
 # CUDA 12.8 wheels: required by RTX PRO 6000 Blackwell (sm_120) cards and fine
 # on older GPUs. Use another index (e.g. cu124) if your driver is older.
