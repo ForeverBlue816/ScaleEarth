@@ -1,0 +1,68 @@
+# ScaleEarth Stage 2: CS-HLoRA + SSE-U on RSVQA-xBEN + GeoLLaVA-8K
+#
+# Follows the Stage-2 recipe of the paper (App. C.2, Table 14) with a bf16
+# frozen backbone. Paths are placeholders: the SLURM script overrides
+# base_model / dataset_config / output_dir, or edit them here.
+#
+#   L = L_VLM(s_eff) + lambda_gsd(t) * L_nll
+#
+# Effective batch = per_device_train_batch_size x gradient_accumulation_steps
+# x num_gpus. The paper uses 1 x 16 x 16 = 256; on 4 GPUs that is 1 x 64 x 4.
+
+# ---- model -----------------------------------------------------------------
+base_model: /path/to/ScaleEarth-stage1        # Stage-1 SFT checkpoint (Qwen3-VL-8B, bf16)
+attn_implementation: auto                     # flash_attention_2 if installed, else sdpa
+
+# ---- CS-HLoRA (LLM blocks only: q/k/v/o + gate/up/down) ----------------------
+cshlora_rank: 64
+cshlora_alpha: 32.0
+cshlora_dropout: 0.0
+gate_alpha_init: 5.0                          # gate sharpness
+tau_init: "0,1,4"                             # log10(GSD) anchors: 1 m / 10 m / 10 km
+tau_group_sizes: "11,21,32"                   # object / structure / semantic ranks
+
+# ---- SSE-U and scale routing -------------------------------------------------
+sse_lr: 1.0e-4
+p_e2e: 0.2                                    # exact GSD -> SSE-U estimate with this prob.
+grad_through_gate: True                       # L_VLM reaches SSE-U through the gate
+lambda_gsd: 0.1
+lambda_gsd_warmup: 0.3                        # during the first 10% of steps
+lambda_gsd_warmup_fraction: 0.1
+sigma_threshold: 0.3                          # inference: trust SSE-U below this sigma
+fallback_gsd: 1.0                             # inference: neutral anchor otherwise
+
+# ---- data --------------------------------------------------------------------
+dataset_config: configs/datasets_xben_geollava8k.json
+min_pixels: 3136
+max_pixels: 12845056                          # ~3584 x 3584
+model_max_length: 16384
+
+# ---- BalancedScaleSampler (per optimizer step) --------------------------------
+exact_ratio: 0.25
+min_scale_bins: 2
+
+# ---- optimisation --------------------------------------------------------------
+output_dir: runs/stage2_xben_geollava8k
+num_train_epochs: 1
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 64               # x 4 GPUs = 256
+learning_rate: 1.0e-4
+weight_decay: 1.0e-3
+warmup_ratio: 0.05
+lr_scheduler_type: cosine
+max_grad_norm: 5.0
+optim: adamw_torch
+bf16: True
+gradient_checkpointing: True
+
+# ---- bookkeeping ---------------------------------------------------------------
+save_strategy: steps
+save_steps: 50                                # optimizer steps; checkpoints hold adapter + SSE-U only
+save_total_limit: 3
+logging_steps: 5
+report_to: tensorboard
+run_name: scaleearth-stage2-xben-geollava8k
+seed: 42
+dataloader_num_workers: 3
+dataloader_drop_last: True
+ddp_find_unused_parameters: False

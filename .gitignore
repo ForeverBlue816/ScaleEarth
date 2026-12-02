@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.DS_Store
+build/
+dist/
+
+# data, weights and runs never go into git (root-level folders only)
+/data/
+/runs/
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# machine-specific
+configs/datasets.local.json
+configs/datasets.smoke.json
+*.out
+*.err
+.env

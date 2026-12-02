@@ -1,0 +1,16 @@
+[
+    {
+        "annotation_path": "data/annotations/rsvqa_xben_train.json",
+        "data_path": "/path/to/data_root",
+        "source": "rsvqa_xben",
+        "default_gsd": 10.0,
+        "sampling_rate": 1.0
+    },
+    {
+        "annotation_path": "data/annotations/geollava8k.json",
+        "data_path": "/path/to/data_root",
+        "source": "geollava8k",
+        "default_gsd": -1,
+        "sampling_rate": 1.0
+    }
+]

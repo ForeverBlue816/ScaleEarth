@@ -1,0 +1,9 @@
+# Install torch / torchvision first, with the wheel that matches your CUDA.
+transformers>=4.57,<5
+accelerate>=1.0
+huggingface_hub>=0.34
+safetensors>=0.4
+pillow>=10.0
+numpy>=1.24
+pyyaml>=6.0
+tensorboard>=2.14
