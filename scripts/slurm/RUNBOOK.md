@@ -78,6 +78,12 @@ bash scripts/slurm/setup_env.sh
 All later commands are run from the repository root. `setup_env.sh` only installs packages and
 is fine on a login node.
 
+The conda environment must sit on SSD storage: an environment on an HDD tier makes every Python
+start crawl. Check with `readlink -f "$SE_PROJECT"`; on NTU EEE Cluster 02 an HDD project resolves
+to `/projects/_hdd/...`. In that case set `SE_ENV` in `env.sh` to a directory on an SSD project
+(ask the user which one) before running `setup_env.sh`. Images, the checkpoint and run outputs
+may stay on the HDD project: training reads only a few tens of files per second.
+
 Gate: the script ends with `Environment ready` and prints torch and transformers versions
 (transformers must be 4.57 or newer).
 
@@ -107,7 +113,9 @@ done
 
 What the steps do: `model` downloads the backbone (17.5 GB). `rsvqa_lr`, `rsvqa_hr`, `xben`,
 `patternnet` and `geollava` download and unpack the images (about 80 GB of archives) and link them
-into the layout the annotations expect. `mtsccd` only checks that the user-provided images exist.
+into the layout the annotations expect (`patternnet` downloads nothing when
+`$SE_DATA_ROOT/PatternNet/images` is already there). `mtsccd` only checks that the user-provided
+images exist.
 `annotations` rebuilds any missing public annotation file from the official sources and verifies
 all of them against `configs/annotations.sha256`. `index` records GeoLLaVA-8K image sizes.
 `config` writes `configs/datasets.local.json`. `check` validates every record and every image path.

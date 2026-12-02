@@ -74,9 +74,13 @@ xben)           # 16 GB, BigEarthNet RGB patches -> RSVQAxBEN/Images/<img_id>.ti
     link_parent_of "$EX/xben" -type f -name "*.tif" -- "$SE_DATA_ROOT/RSVQAxBEN/Images"
     ;;
 patternnet)     # 1.4 GB -> PatternNet/images/<class>/<class>NNN.jpg
-    hf download torchgeo/PatternNet PatternNet.zip --repo-type dataset --local-dir "$DL/patternnet"
-    7z x -y -o"$EX/patternnet" "$DL/patternnet/PatternNet.zip" > /dev/null
-    link_parent_of "$EX/patternnet" -type d -name airplane -- "$SE_DATA_ROOT/PatternNet/images"
+    if [[ -d "$SE_DATA_ROOT/PatternNet/images/airplane" ]]; then   # already placed by the user
+        echo "found $SE_DATA_ROOT/PatternNet/images ($(find -L "$SE_DATA_ROOT/PatternNet/images" -name '*.jpg' | wc -l) jpg files), not downloading"
+    else
+        hf download torchgeo/PatternNet PatternNet.zip --repo-type dataset --local-dir "$DL/patternnet"
+        7z x -y -o"$EX/patternnet" "$DL/patternnet/PatternNet.zip" > /dev/null
+        link_parent_of "$EX/patternnet" -type d -name airplane -- "$SE_DATA_ROOT/PatternNet/images"
+    fi
     ;;
 geollava)       # 48 x 1 GB split zip -> GeoLLaVA-8K/ft3_synthetic/..., GeoLLaVA-8K/DOTA/..., ...
     hf download initiacms/GeoLLaVA-Data --repo-type dataset \
