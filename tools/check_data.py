@@ -5,8 +5,8 @@ Checks every annotation record (conversation structure, <image> placeholders
 vs. images, GSD field), prints the GSD composition per source and tier, and
 optionally verifies that the images exist and decode.
 
-    python tools/check_data.py configs/datasets_xben_geollava8k.json
-    python tools/check_data.py configs/datasets_xben_geollava8k.json --check-images --open 200
+    python tools/check_data.py configs/datasets_geoscale.json
+    python tools/check_data.py configs/datasets_geoscale.json --check-images --open 200
 
 Exit code 1 if any record is malformed or any checked image is missing.
 Standard library only (Pillow is needed just for --open).

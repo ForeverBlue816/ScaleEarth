@@ -59,3 +59,37 @@ def gaussian_nll(
     diff2 = (target[mask] - mu[mask]) ** 2
     lv = log_var[mask]
     return (0.5 * (diff2 * torch.exp(-lv) + lv)).mean()
+
+
+def interval_nll(
+    mu: torch.Tensor,
+    log_var: torch.Tensor,
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    """Interval-censored likelihood for range-annotated samples (extension).
+
+    A sample whose GSD is only known to lie in ``[g_lo, g_hi]`` still carries
+    scale information. Instead of dropping it from the SSE-U loss, score the
+    probability mass the predicted Gaussian puts on the interval:
+
+        L = -log( Phi((hi - mu) / sigma) - Phi((lo - mu) / sigma) )
+
+    with ``lo`` / ``hi`` in log10-GSD. It reduces to no penalty once the
+    prediction sits inside the interval with a sigma well below its width, so
+    the learned sigma ends up reflecting how wide the annotation is.
+    """
+    if not bool(mask.any()):
+        return (mu.sum() + log_var.sum()) * 0.0
+    m, lv = mu[mask], log_var[mask]
+    inv_sigma = torch.exp(-0.5 * lv)
+    a = (lo[mask] - m) * inv_sigma
+    b = (hi[mask] - m) * inv_sigma
+    # Evaluate in the lower tail, where log_ndtr is accurate: Phi(b) - Phi(a) = Phi(-a) - Phi(-b)
+    flip = (a + b) > 0
+    a, b = torch.where(flip, -b, a), torch.where(flip, -a, b)
+    log_b = torch.special.log_ndtr(b)
+    log_a = torch.special.log_ndtr(a)
+    log_p = log_b + torch.log1p(-torch.exp((log_a - log_b).clamp(max=-1e-6)))
+    return -log_p.mean()

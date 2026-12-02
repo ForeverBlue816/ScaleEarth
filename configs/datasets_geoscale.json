@@ -1,0 +1,44 @@
+[
+    {
+        "annotation_path": "data/annotations/rsvqa_hr_trainval.json",
+        "data_path": "/path/to/data_root",
+        "source": "rsvqa_hr",
+        "default_gsd": 0.15,
+        "image_size": [512, 512]
+    },
+    {
+        "annotation_path": "data/annotations/rsvqa_lr_train.json",
+        "data_path": "/path/to/data_root",
+        "source": "rsvqa_lr",
+        "default_gsd": 10.0,
+        "image_size": [256, 256]
+    },
+    {
+        "annotation_path": "data/annotations/rsvqa_xben_train.json",
+        "data_path": "/path/to/data_root",
+        "source": "rsvqa_xben",
+        "default_gsd": 10.0,
+        "image_size": [120, 120]
+    },
+    {
+        "annotation_path": "data/annotations/mtsccd_vqa.json",
+        "data_path": "/path/to/data_root",
+        "source": "mtsccd",
+        "default_gsd": 1.01,
+        "image_size": [300, 300]
+    },
+    {
+        "annotation_path": "data/annotations/patternnet_vqa.json",
+        "data_path": "/path/to/data_root",
+        "source": "patternnet",
+        "default_gsd": -1,
+        "image_size": [256, 256]
+    },
+    {
+        "annotation_path": "data/annotations/geollava8k.json",
+        "data_path": "/path/to/data_root",
+        "source": "geollava8k",
+        "default_gsd": -1,
+        "size_index": "data/annotations/geollava8k.sizes.json"
+    }
+]

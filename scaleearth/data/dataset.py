@@ -11,7 +11,13 @@ Annotation files are LLaVA-style JSON / JSONL, one conversation per record:
 A dataset config (JSON list) points at the annotation files:
 
     [{"annotation_path": "...", "data_path": "<image root>", "source": "...",
-      "default_gsd": -1, "sampling_rate": 1.0}]
+      "default_gsd": -1, "sampling_rate": 1.0,
+      "image_size": [120, 120],              # optional: every image has this size
+      "size_index": "sizes.json"}]           # optional: {"<image path>": [w, h]}
+
+``image_size`` / ``size_index`` only feed a per-sample cost estimate (visual
+tokens), which the sampler uses to give all DDP ranks similarly sized samples
+at each step. See tools/index_image_sizes.py.
 """
 
 from __future__ import annotations
@@ -40,10 +46,25 @@ IMAGE_PLACEHOLDER = "<image>"
 Image.MAX_IMAGE_PIXELS = 400_000_000
 
 
-def load_rgb(path: str) -> Image.Image:
+# Assumed token count of an image whose size is not known ahead of time. Only
+# used to order samples (see BalancedScaleSampler), never for the model.
+UNKNOWN_IMAGE_TOKENS = 4096.0
+PIXELS_PER_TOKEN = 32 * 32  # 16 px patches, 2 x 2 merge
+
+
+def load_rgb(path: str, max_pixels: Optional[int] = None) -> Image.Image:
     """Open an image as 8-bit RGB. 16-bit / float rasters (e.g. raw Sentinel-2
-    GeoTIFFs) are stretched to 8 bits with a 2-98 percentile clip."""
+    GeoTIFFs) are stretched to 8 bits with a 2-98 percentile clip.
+
+    With ``max_pixels``, a JPEG far larger than the budget is decoded at a
+    reduced DCT scale (never below the budget), which makes loading an
+    8k x 8k scene several times faster than a full-resolution decode."""
     img = Image.open(path)
+    if max_pixels and img.format == "JPEG":
+        w, h = img.size
+        if w * h > max_pixels:
+            r = (max_pixels / (w * h)) ** 0.5
+            img.draft("RGB", (int(w * r) + 1, int(h * r) + 1))  # picks a scale >= requested
     if img.mode in ("I;16", "I;16B", "I;16L", "I", "F"):
         arr = np.asarray(img, dtype=np.float32)
         lo, hi = np.percentile(arr, (2, 98))
@@ -162,6 +183,8 @@ class GSDVQADataset(Dataset):
         source_ids: List[int] = []
         lo_list: List[float] = []
         hi_list: List[float] = []
+        cost_list: List[float] = []
+        self.min_pixels = min_pixels
 
         for cfg in dataset_configs:
             anns = read_annotations(cfg["annotation_path"])
@@ -171,6 +194,14 @@ class GSDVQADataset(Dataset):
             default_source = cfg.get("source", "unknown")
             default_gsd = cfg.get("default_gsd", -1)
             data_path = cfg.get("data_path", "")
+            fixed_size = cfg.get("image_size")
+            size_index = {}
+            if cfg.get("size_index"):
+                if os.path.exists(cfg["size_index"]):
+                    with open(cfg["size_index"]) as f:
+                        size_index = json.load(f)
+                else:
+                    logger.warning("size_index %s not found: image costs unknown", cfg["size_index"])
             n_exact = 0
             for ann in anns:
                 source = ann.get("source", default_source)
@@ -193,6 +224,9 @@ class GSDVQADataset(Dataset):
                 source_ids.append(self.source_names.index(source))
                 lo_list.append(lo)
                 hi_list.append(hi)
+                sizes = [tuple(fixed_size) if fixed_size else size_index.get(p) for p in images]
+                text_chars = sum(len(t["value"]) for t in ann["conversations"])
+                cost_list.append(self._estimate_tokens(sizes, max_pixels) + text_chars / 4.0)
             logger.info(
                 "loaded %d samples (%d exact-GSD) from %s", len(anns), n_exact, cfg["annotation_path"]
             )
@@ -200,17 +234,33 @@ class GSDVQADataset(Dataset):
         self.gsd_lo = np.asarray(lo_list, dtype=np.float32)
         self.gsd_hi = np.asarray(hi_list, dtype=np.float32)
         self.source_ids = np.asarray(source_ids, dtype=np.int64)
+        # estimated sequence length (tokens) per sample, for cost-aware ordering
+        self.costs = np.asarray(cost_list, dtype=np.float32)
 
         if max_samples is not None and 0 < max_samples < len(self._records):
             keep = sorted(rng.sample(range(len(self._records)), max_samples))
             self._records = [self._records[i] for i in keep]
             self.gsd_lo, self.gsd_hi = self.gsd_lo[keep], self.gsd_hi[keep]
             self.source_ids = self.source_ids[keep]
+            self.costs = self.costs[keep]
 
         self._warned = 0
 
     def __len__(self) -> int:
         return len(self._records)
+
+    def _estimate_tokens(self, sizes, max_pixels: int) -> float:
+        """Visual tokens after the processor's resize, from (w, h) sizes."""
+        if not sizes:
+            return 0.0
+        budget = max_pixels // len(sizes)  # multi-image samples share the budget
+        total = 0.0
+        for size in sizes:
+            if size is None:
+                total += min(UNKNOWN_IMAGE_TOKENS, budget / PIXELS_PER_TOKEN)
+            else:
+                total += min(max(size[0] * size[1], self.min_pixels), budget) / PIXELS_PER_TOKEN
+        return total
 
     def summary(self) -> str:
         exact = int(((self.gsd_lo > 0) & (self.gsd_hi == self.gsd_lo)).sum())
@@ -248,11 +298,12 @@ class GSDVQADataset(Dataset):
         ann = json.loads(self._records[i])
         messages = build_messages(ann)
         text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-        images = [load_rgb(p) for p in ann["image"]]
+        # multi-image samples share one pixel budget, so that e.g. a bi-temporal
+        # pair still fits into model_max_length
+        budget = self.max_pixels // max(1, len(ann["image"]))
+        images = [load_rgb(p, budget) for p in ann["image"]]
         if len(images) > 1:
-            # multi-image samples share one pixel budget, so that e.g. a
-            # bi-temporal pair still fits into model_max_length
-            images = [fit_pixels(im, self.max_pixels // len(images)) for im in images]
+            images = [fit_pixels(im, budget) for im in images]
         enc = self.processor(text=[text], images=images or None, return_tensors="pt")
 
         input_ids = enc["input_ids"][0]

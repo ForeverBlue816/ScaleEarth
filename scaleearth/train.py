@@ -3,10 +3,10 @@
     L = L_VLM(s_eff) + lambda_gsd(t) * L_nll
 
 Single GPU:
-    python -m scaleearth.train --config configs/stage2_xben_geollava8k.yaml
+    python -m scaleearth.train --config configs/stage2_geoscale.yaml
 
 Multi-GPU (DDP):
-    torchrun --nproc_per_node 4 -m scaleearth.train --config configs/stage2_xben_geollava8k.yaml
+    torchrun --nproc_per_node 4 -m scaleearth.train --config configs/stage2_geoscale.yaml
 
 Any config key can be overridden on the command line (``--learning_rate 5e-5``).
 The run resumes automatically from the newest ``checkpoint-*`` in ``output_dir``.
@@ -42,6 +42,9 @@ class ScaleEarthTrainingArguments(TrainingArguments):
     init_adapter: Optional[str] = field(
         default=None, metadata={"help": "Optional adapter directory to initialise CS-HLoRA + SSE-U from."}
     )
+    init_sse: Optional[str] = field(
+        default=None, metadata={"help": "Optional adapter directory to initialise only the SSE-U head from."}
+    )
     attn_implementation: str = field(default="auto", metadata={"help": "auto | flash_attention_2 | sdpa | eager"})
 
     # --- CS-HLoRA ---
@@ -53,6 +56,9 @@ class ScaleEarthTrainingArguments(TrainingArguments):
     tau_group_sizes: str = field(default="11,21,32", metadata={"help": "Rank-group sizes at rank 64."})
     tau_anchor_decay: Optional[float] = field(
         default=None, metadata={"help": "Decay of tau towards its init (defaults to weight_decay)."}
+    )
+    gate_lr: Optional[float] = field(
+        default=None, metadata={"help": "Learning rate of tau / alpha (defaults to learning_rate)."}
     )
 
     # --- SSE-U / scale routing ---
@@ -66,6 +72,22 @@ class ScaleEarthTrainingArguments(TrainingArguments):
     lambda_gsd_warmup_fraction: float = 0.1
     sigma_threshold: float = 0.3
     fallback_gsd: float = 1.0
+    range_nll_weight: float = field(
+        default=0.0,
+        metadata={"help": "Weight of the interval likelihood that lets range-annotated samples supervise "
+                          "SSE-U. 0 = paper loss (exact-GSD samples only)."},
+    )
+
+    # --- efficiency (no effect on the optimisation target) ---
+    checkpoint_min_tokens: int = field(
+        default=0,
+        metadata={"help": "With gradient_checkpointing, only checkpoint sequences of at least this many "
+                          "tokens; shorter ones skip the recomputation. 0 = always checkpoint."},
+    )
+    cost_aware_order: bool = field(
+        default=True,
+        metadata={"help": "Give all DDP ranks similarly sized samples at each micro-step."},
+    )
 
     # --- data ---
     dataset_config: str = field(default="", metadata={"help": "JSON list of dataset entries."})
@@ -141,7 +163,7 @@ class ScaleEarthTrainer(Trainer):
         groups = [
             {"params": lora, "lr": self.args.learning_rate, "weight_decay": self.args.weight_decay, "group_name": "lora"},
             # tau / alpha: no decay towards zero (tau is decayed towards its init instead)
-            {"params": gate, "lr": self.args.learning_rate, "weight_decay": 0.0, "group_name": "gate"},
+            {"params": gate, "lr": self.args.gate_lr or self.args.learning_rate, "weight_decay": 0.0, "group_name": "gate"},
             {"params": sse, "lr": self.args.sse_lr, "weight_decay": 0.0, "group_name": "sse"},
         ]
         optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(self.args, model)
@@ -164,6 +186,8 @@ class ScaleEarthTrainer(Trainer):
                 st["gsd_nll"].append(float(out.gsd_nll))
                 target = torch.log10(inputs["gsd_lo"].clamp_min(1e-6)).to(out.sse_mu.device)
                 st["sse_abs_err_log10"].append(float((out.sse_mu - target)[exact].abs().mean()))
+            if out.range_nll is not None and bool(out.range_mask.any()):
+                st["range_nll"].append(float(out.range_nll))
             st["sse_sigma"].append(float(torch.exp(0.5 * out.sse_log_var).mean()))
         st["s_eff"].append(float(out.s_eff.mean()))
         st["frac_exact"].append(float(out.exact_mask.float().mean()))
@@ -257,8 +281,12 @@ def build_model(args: ScaleEarthTrainingArguments) -> ScaleEarthModel:
         attn_implementation=args.attn_implementation,
     )
     model.base.config.use_cache = False
+    model.range_nll_weight = args.range_nll_weight
+    model.checkpoint_min_tokens = args.checkpoint_min_tokens
     if args.init_adapter:
         model.load_adapter(args.init_adapter)
+    if args.init_sse:
+        model.load_sse(args.init_sse)
     return model
 
 
@@ -295,7 +323,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     logger.info("train set: %s", dataset.summary())
 
     # One sampler window = the samples behind one optimizer step.
-    window = args.per_device_train_batch_size * max(1, args.world_size) * args.gradient_accumulation_steps
+    group = args.per_device_train_batch_size * max(1, args.world_size)  # samples per micro-step
+    window = group * args.gradient_accumulation_steps
     sampler = BalancedScaleSampler(
         dataset.gsd_lo,
         dataset.gsd_hi,
@@ -303,10 +332,14 @@ def main(argv: Optional[List[str]] = None) -> None:
         exact_ratio=args.exact_ratio,
         min_scale_bins=args.min_scale_bins,
         seed=args.seed,
+        costs=dataset.costs if args.cost_aware_order else None,
+        group_size=group,
     )
     logger.info(
-        "sampler: window=%d (>= %d exact, >= %d scale tiers), %d optimizer steps per epoch",
+        "sampler: window=%d (>= %d exact, >= %d scale tiers), %d optimizer steps per epoch, "
+        "every sample drawn at least once (%d re-draws)",
         sampler.window_size, sampler.exact_per_window, sampler.min_scale_bins, sampler.num_windows,
+        len(sampler) - len(dataset),
     )
 
     trainer = ScaleEarthTrainer(

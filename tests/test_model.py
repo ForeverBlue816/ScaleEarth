@@ -243,3 +243,61 @@ def test_generate_refuses_training_mode(tiny_model):
     tiny_model.train()
     with pytest.raises(RuntimeError):
         tiny_model.generate(input_ids=torch.ones(1, 3, dtype=torch.long))
+
+
+def test_range_samples_supervise_sse_only_when_enabled(tiny_model):
+    tiny_model.train()
+    tiny_model.se_config.p_e2e = 0.0
+    batch = make_batch(**TWO)
+    lo, hi = torch.tensor([0.3, 0.1]), torch.tensor([0.8, 4.5])  # two range samples, no exact one
+
+    out = tiny_model(**batch, gsd_lo=lo, gsd_hi=hi)  # paper loss
+    assert out.range_nll is None and out.gsd_nll.item() == 0.0
+    assert torch.allclose(out.loss, out.vlm_loss)
+
+    tiny_model.range_nll_weight = 1.0
+    tiny_model.zero_grad()
+    out = tiny_model(**batch, gsd_lo=lo, gsd_hi=hi)
+    assert out.range_mask.tolist() == [True, True] and out.range_nll.item() > 0
+    assert torch.allclose(out.loss, out.vlm_loss + tiny_model.lambda_gsd * out.range_nll, atol=1e-6)
+    out.loss.backward()
+    assert tiny_model.sse_head.mu_head.weight.grad.abs().sum() > 0
+
+    # mixed batch: mean over all supervised samples
+    out = tiny_model(**batch, gsd_lo=torch.tensor([10.0, 0.3]), gsd_hi=torch.tensor([10.0, 0.8]))
+    expect = 0.5 * (out.gsd_nll + out.range_nll)
+    assert torch.allclose(out.loss, out.vlm_loss + tiny_model.lambda_gsd * expect, atol=1e-6)
+
+
+def test_adaptive_checkpointing_toggles_by_length_and_keeps_gradients(tiny_model):
+    tiny_model.train()
+    _perturb(tiny_model)
+    batch = make_batch(**TWO)
+    lo, hi = torch.tensor([10.0, 0.5]), torch.tensor([10.0, 0.5])
+    ref = _grads(tiny_model, batch, lo, hi)
+
+    tiny_model.gradient_checkpointing_enable()
+    layers = tiny_model.base.model.language_model.layers
+    assert not any(getattr(b, "gradient_checkpointing", False) for b in tiny_model.visual.blocks)  # frozen ViT
+    seq = batch["input_ids"].shape[1]
+
+    tiny_model.checkpoint_min_tokens = seq + 1  # this batch is "short": no checkpointing
+    short = _grads(tiny_model, batch, lo, hi)
+    assert not layers[0].gradient_checkpointing
+    tiny_model.checkpoint_min_tokens = seq  # now it counts as long
+    long = _grads(tiny_model, batch, lo, hi)
+    assert layers[0].gradient_checkpointing
+    for n in ref:
+        assert torch.allclose(ref[n], short[n], atol=1e-6, rtol=1e-4), n
+        assert torch.allclose(ref[n], long[n], atol=1e-6, rtol=1e-4), n
+
+
+def test_load_sse_only(tiny_model, tmp_path):
+    _perturb(tiny_model)
+    with torch.no_grad():
+        tiny_model.sse_head.mu_head.bias.fill_(0.42)
+    tiny_model.save_adapter(str(tmp_path))
+    other = ScaleEarthModel(make_tiny_qwen3vl(), ScaleEarthConfig(rank=8))
+    other.load_sse(str(tmp_path))
+    assert other.sse_head.mu_head.bias.item() == pytest.approx(0.42)
+    assert next(iter(other.cshlora_modules().values())).lora_B.weight.abs().sum() == 0  # adapter untouched

@@ -6,7 +6,7 @@
 #SBATCH --output=%x-%j.out
 #SBATCH --error=%x-%j.err
 #
-# Stage 2 (CS-HLoRA + SSE-U) on RSVQA-xBEN + GeoLLaVA-8K, single node, DDP.
+# Stage 2 (CS-HLoRA + SSE-U) on the GeoScale-VQA corpus, single node, DDP.
 # Submit from the repo root:  sbatch scripts/slurm/train_stage2.sbatch
 #
 # * The effective batch (256, as in the paper) is kept whatever the GPU count:
@@ -24,14 +24,17 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 NGPU=$(nvidia-smi -L | wc -l)
 EFFECTIVE_BATCH=${EFFECTIVE_BATCH:-256}
+if (( EFFECTIVE_BATCH % NGPU != 0 )); then
+    echo "EFFECTIVE_BATCH=$EFFECTIVE_BATCH is not divisible by $NGPU GPUs" >&2; exit 2
+fi
 ACCUM=$(( EFFECTIVE_BATCH / NGPU ))
-OUT=${OUT:-$SE_RUNS/stage2_xben_geollava8k}
+OUT=${OUT:-$SE_RUNS/stage2_geoscale}
 DATASETS=${DATASETS:-configs/datasets.local.json}
 
 echo "job ${SLURM_JOB_ID:-local} on $(hostname): ${NGPU} GPU(s), grad accumulation ${ACCUM}, output ${OUT}"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
-ARGS=(--config configs/stage2_xben_geollava8k.yaml
+ARGS=(--config configs/stage2_geoscale.yaml
       --base_model "$SE_MODEL_DIR" --dataset_config "$DATASETS"
       --output_dir "$OUT" --gradient_accumulation_steps "$ACCUM" "$@")
 

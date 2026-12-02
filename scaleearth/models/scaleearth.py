@@ -41,7 +41,7 @@ from .cs_hlora import (
     inject_cshlora,
     load_cshlora_state_dict,
 )
-from .sse_u import ScaleEstimationHeadU, gaussian_nll
+from .sse_u import ScaleEstimationHeadU, gaussian_nll, interval_nll
 
 IGNORE_INDEX = -100
 
@@ -94,11 +94,13 @@ class ScaleEarthOutput(ModelOutput):
     logits: Optional[torch.Tensor] = None
     vlm_loss: Optional[torch.Tensor] = None
     gsd_nll: Optional[torch.Tensor] = None
+    range_nll: Optional[torch.Tensor] = None
     sse_mu: Optional[torch.Tensor] = None
     sse_log_var: Optional[torch.Tensor] = None
     s_eff: Optional[torch.Tensor] = None
     scale_source: Optional[torch.Tensor] = None
     exact_mask: Optional[torch.Tensor] = None
+    range_mask: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -157,6 +159,13 @@ class ScaleEarthModel(nn.Module):
 
         # SSE-U loss weight; the trainer updates it following the schedule.
         self.lambda_gsd = 0.1
+        # Weight of the interval likelihood on range-annotated samples
+        # (0 = paper behaviour: only exact-GSD samples supervise SSE-U).
+        self.range_nll_weight = 0.0
+        # Gradient checkpointing only pays off on long sequences. Shorter ones
+        # skip it (no recomputation in backward); 0 = always checkpoint.
+        self.checkpoint_min_tokens = 0
+        self._ckpt_layers: List[nn.Module] = []
 
         object.__setattr__(self, "_ctx", None)
         self.last_scale_info: Optional[Dict[str, Any]] = None
@@ -185,9 +194,24 @@ class ScaleEarthModel(nn.Module):
         kwargs = dict(gradient_checkpointing_kwargs or {})
         kwargs["use_reentrant"] = False
         self.base.gradient_checkpointing_enable(gradient_checkpointing_kwargs=kwargs)
+        # The ViT is frozen and its input needs no gradient: nothing to checkpoint.
+        for m in self.visual.modules():
+            if hasattr(m, "gradient_checkpointing"):
+                m.gradient_checkpointing = False
+        self._ckpt_layers = [
+            m for m in self.base.model.language_model.modules() if hasattr(m, "gradient_checkpointing")
+        ]
 
     def gradient_checkpointing_disable(self):
         self.base.gradient_checkpointing_disable()
+        self._ckpt_layers = []
+
+    def _set_checkpointing_for(self, seq_len: int) -> None:
+        if self._ckpt_layers and self.checkpoint_min_tokens > 0:
+            use = seq_len >= self.checkpoint_min_tokens
+            if self._ckpt_layers[0].gradient_checkpointing != use:
+                for m in self._ckpt_layers:
+                    m.gradient_checkpointing = use
 
     def trainable_parameters(self):
         return [p for p in self.parameters() if p.requires_grad]
@@ -382,6 +406,8 @@ class ScaleEarthModel(nn.Module):
         """``gsd_lo`` / ``gsd_hi`` are per-sample GSDs in metres: equal for an
         exact GSD, lo < hi for a range, <= 0 for unknown."""
         batch = input_ids.shape[0]
+        if self.training:
+            self._set_checkpointing_for(input_ids.shape[1])
         ctx = self._begin(batch, input_ids.device, gsd_lo, gsd_hi, image_counts)
         try:
             outputs = self.base.model(
@@ -410,26 +436,35 @@ class ScaleEarthModel(nn.Module):
         vlm_loss = self._lm_loss(hidden, labels)
 
         exact = (ctx.gsd_lo > 0) & (ctx.gsd_hi <= ctx.gsd_lo)
+        ranged = (ctx.gsd_lo > 0) & (ctx.gsd_hi > ctx.gsd_lo)
+        range_nll = None
         if mu is None:
             # text-only batch: keep SSE-U in the graph so DDP sees every parameter
-            nll = sum(p.sum() for p in self.sse_head.parameters()) * 0.0
-            exact = torch.zeros_like(exact)
+            sse_loss = nll = sum(p.sum() for p in self.sse_head.parameters()) * 0.0
+            exact, ranged = torch.zeros_like(exact), torch.zeros_like(ranged)
         else:
-            target = torch.log10(ctx.gsd_lo.clamp_min(1e-6)).to(mu.device)
-            exact = exact.to(mu.device)
-            nll = gaussian_nll(mu, log_var, target, exact)
-        nll = nll.to(vlm_loss.device)
-        loss = vlm_loss + self.lambda_gsd * nll
+            log_lo = torch.log10(ctx.gsd_lo.clamp_min(1e-6)).to(mu.device)
+            log_hi = torch.log10(ctx.gsd_hi.clamp_min(1e-6)).to(mu.device)
+            exact, ranged = exact.to(mu.device), ranged.to(mu.device)
+            sse_loss = nll = gaussian_nll(mu, log_var, log_lo, exact)
+            if self.range_nll_weight > 0:
+                range_nll = interval_nll(mu, log_var, log_lo, log_hi, ranged)
+                n_e, n_r = int(exact.sum()), int(ranged.sum())
+                if n_r > 0:  # mean over every supervised sample of the batch
+                    sse_loss = (n_e * nll + self.range_nll_weight * n_r * range_nll) / (n_e + n_r)
+        loss = vlm_loss + self.lambda_gsd * sse_loss.to(vlm_loss.device)
 
         return ScaleEarthOutput(
             loss=loss,
             vlm_loss=vlm_loss.detach(),
             gsd_nll=nll.detach(),
+            range_nll=None if range_nll is None else range_nll.detach(),
             sse_mu=None if mu is None else mu.detach(),
             sse_log_var=None if log_var is None else log_var.detach(),
             s_eff=ctx.s_eff.detach(),
             scale_source=ctx.source,
             exact_mask=exact,
+            range_mask=ranged,
         )
 
     def _lm_loss(self, hidden: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
@@ -501,6 +536,11 @@ class ScaleEarthModel(nn.Module):
 
     def load_adapter(self, adapter_dir: str) -> None:
         load_cshlora_state_dict(self.base, _load_tensors(adapter_dir, ADAPTER_FILE, "cshlora_adapters.bin"))
+        self.load_sse(adapter_dir)
+
+    def load_sse(self, adapter_dir: str) -> None:
+        """Warm-start only the SSE-U head (e.g. when the earlier adapter has
+        already been merged into the backbone and must not be applied twice)."""
         sse = _load_tensors(adapter_dir, SSE_FILE, "sse_u.bin")
         self.sse_head.load_state_dict({k: v.float() for k, v in sse.items()})
 

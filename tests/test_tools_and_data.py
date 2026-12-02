@@ -42,7 +42,8 @@ def test_xben_converter_balances_images_and_is_deterministic(tmp_path):
     q, a = _xben_fixture(tmp_path)
     out1, out2 = tmp_path / "o1.json", tmp_path / "o2.json"
     for out in (out1, out2):
-        r = _run("convert_rsvqa_xben.py", "--questions", q, "--answers", a, "--output", out, "--max-samples", 8)
+        r = _run("convert_rsvqa.py", "--dataset", "xben", "--questions", q, "--answers", a, "--output", out,
+                 "--max-samples", 8)
         assert r.returncode == 0, r.stderr
     recs = json.loads(out1.read_text())
     assert recs == json.loads(out2.read_text())
@@ -62,7 +63,7 @@ def test_xben_converter_balances_images_and_is_deterministic(tmp_path):
 
 def test_xben_converter_streams_across_chunk_boundaries(tmp_path):
     sys.path.insert(0, str(ROOT / "tools"))
-    from convert_rsvqa_xben import iter_json_array
+    from convert_rsvqa import iter_json_array
 
     q, _ = _xben_fixture(tmp_path)
     expected = json.loads(q.read_text())["questions"]
@@ -173,3 +174,60 @@ def test_fit_pixels_shares_the_budget():
     assert small.size[0] * small.size[1] <= 1_000_000
     assert abs(small.size[0] / small.size[1] - 2.0) < 0.01
     assert fit_pixels(img, 10_000_000) is img
+
+
+def test_rsvqa_presets_keep_every_question_and_merge_splits(tmp_path):
+    q, a = _xben_fixture(tmp_path)  # same release format as LR / HR
+    # a second "split" file with one more image
+    q2, a2 = tmp_path / "q2.json", tmp_path / "a2.json"
+    q2.write_text(json.dumps({"questions": [
+        {"id": 900, "img_id": 77, "type": "count", "question": "How many roads?", "answers_ids": [900], "active": True},
+        {"id": 901, "img_id": 77, "type": "count", "question": "ignored", "answers_ids": [901], "active": False}]}))
+    a2.write_text(json.dumps({"answers": [
+        {"id": 900, "question_id": 900, "answer": "3", "active": True}]}))
+    out = tmp_path / "hr.json"
+    r = _run("convert_rsvqa.py", "--dataset", "hr", "--questions", q, q2, "--answers", a, a2, "--output", out)
+    assert r.returncode == 0, r.stderr
+    recs = json.loads(out.read_text())
+    assert len(recs) == 6 * 5 + 1
+    last = recs[-1]
+    assert last["id"] == "rsvqa_hr/900" and last["image"] == "RSVQA_HR/Data/77.tif"
+    assert last["gsd"] == 0.15 and last["source"] == "rsvqa_hr"
+    assert last["conversations"][1]["value"] == "3"
+    assert all(x["conversations"][0]["value"].endswith("single word or phrase.") for x in recs)
+
+    out = tmp_path / "lr.json"
+    assert _run("convert_rsvqa.py", "--dataset", "lr", "--questions", q, "--answers", a, "--output", out).returncode == 0
+    rec = json.loads(out.read_text())[0]
+    assert rec["gsd"] == 10.0 and rec["image"].startswith("RSVQA_LR/Images_LR/")
+
+
+def test_index_image_sizes_and_cost_estimates(tmp_path):
+    from PIL import Image
+
+    (tmp_path / "img").mkdir()
+    Image.new("RGB", (640, 320)).save(tmp_path / "img" / "a.jpg")
+    Image.new("RGB", (120, 120)).save(tmp_path / "img" / "b.png")
+    ann = tmp_path / "ann.json"
+    conv = [{"from": "human", "value": "<image>\nq"}, {"from": "gpt", "value": "a"}]
+    ann.write_text(json.dumps([{"image": "img/a.jpg", "conversations": conv, "gsd": 0.5},
+                               {"image": ["img/b.png"], "conversations": conv, "gsd": 10.0},
+                               {"image": "img/missing.jpg", "conversations": conv, "gsd": 1.0}]))
+    out = tmp_path / "sizes.json"
+    r = _run("index_image_sizes.py", "--annotations", ann, "--image-root", tmp_path, "--output", out)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(out.read_text()) == {"img/a.jpg": [640, 320], "img/b.png": [120, 120]}
+
+
+def test_jpeg_draft_decode_never_goes_below_the_budget(tmp_path):
+    from PIL import Image
+
+    from scaleearth.data.dataset import load_rgb
+
+    path = tmp_path / "big.jpg"
+    Image.new("RGB", (4000, 3000), (10, 120, 200)).save(path)
+    full = load_rgb(str(path))
+    assert full.size == (4000, 3000)
+    small = load_rgb(str(path), max_pixels=1_000_000)  # an 1/2 DCT scale still covers the budget
+    assert small.size == (2000, 1500) and small.mode == "RGB"
+    assert load_rgb(str(path), max_pixels=20_000_000).size == (4000, 3000)
